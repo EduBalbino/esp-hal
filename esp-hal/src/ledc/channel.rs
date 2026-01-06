@@ -1,713 +1,297 @@
-//! # LEDC channel
+//! # LEDC Channel
 //!
-//! ## Overview
-//! The LEDC Channel module  provides a high-level interface to
-//! configure and control individual PWM channels of the LEDC peripheral.
-//!
-//! ## Configuration
-//! The module allows precise and flexible control over LED lighting and other
-//! `Pulse-Width Modulation (PWM)` applications by offering configurable duty
-//! cycles and frequencies.
+//! Channel configuration with compile-time validation via const generics and typestates.
+//! ESP32-S3 only, no fade support.
 
-use super::timer::{TimerIFace, TimerSpeed};
+use core::marker::PhantomData;
+
+use super::{
+    LedcClockSource,
+    LowSpeed,
+    duty::Duty,
+    sealed::{ValidChannel, ValidDutyBits, ValidTimer},
+    timer::{Configured, Timer},
+};
 use crate::{
-    gpio::{
-        DriveMode,
-        OutputConfig,
-        OutputSignal,
-        interconnect::{self, PeripheralOutput},
-    },
-    pac::ledc::RegisterBlock,
+    gpio::{OutputSignal, interconnect::PeripheralOutput},
     peripherals::LEDC,
 };
 
-/// Fade parameter sub-errors
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum FadeError {
-    /// Start duty % out of range
-    StartDuty,
-    /// End duty % out of range
-    EndDuty,
-    /// Duty % change from start to end is out of range
-    DutyRange,
-    /// Duration too long for timer frequency and duty resolution
-    Duration,
-}
+// ============================================================================
+// Channel typestates
+// ============================================================================
 
-/// Channel errors
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum Error {
-    /// Invalid duty % value
-    Duty,
-    /// Timer not configured
-    Timer,
-    /// Channel not configured
-    Channel,
-    /// Fade parameters invalid
-    Fade(FadeError),
-}
+/// Channel is not attached to a timer.
+pub struct Unattached;
 
-/// Channel number
-#[derive(PartialEq, Eq, Copy, Clone, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum Number {
-    /// Channel 0
-    Channel0 = 0,
-    /// Channel 1
-    Channel1 = 1,
-    /// Channel 2
-    Channel2 = 2,
-    /// Channel 3
-    Channel3 = 3,
-    /// Channel 4
-    Channel4 = 4,
-    /// Channel 5
-    Channel5 = 5,
-    #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-    /// Channel 6
-    Channel6 = 6,
-    #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-    /// Channel 7
-    Channel7 = 7,
-}
-
-/// Channel configuration
-pub mod config {
-    use crate::{
-        gpio::DriveMode,
-        ledc::timer::{TimerIFace, TimerSpeed},
-    };
-
-    /// Channel configuration
-    #[derive(Copy, Clone)]
-    pub struct Config<'a, S: TimerSpeed> {
-        /// A reference to the timer associated with this channel.
-        pub timer: &'a dyn TimerIFace<S>,
-        /// The duty cycle percentage (0-100).
-        pub duty_pct: u8,
-        /// The pin configuration (PushPull or OpenDrain).
-        pub drive_mode: DriveMode,
-    }
-}
-
-/// Channel interface
-pub trait ChannelIFace<'a, S: TimerSpeed + 'a>
+/// Channel is attached to a timer with the given configuration.
+pub struct Attached<const TIM: u8, CS, const FREQ_HZ: u32, const DUTY_BITS: u8>
 where
-    Channel<'a, S>: ChannelHW,
+    (): ValidTimer<TIM> + ValidDutyBits<DUTY_BITS>,
 {
-    /// Configure channel
-    fn configure(&mut self, config: config::Config<'a, S>) -> Result<(), Error>;
-
-    /// Set channel duty HW
-    fn set_duty(&self, duty_pct: u8) -> Result<(), Error>;
-
-    /// Start a duty-cycle fade
-    fn start_duty_fade(
-        &self,
-        start_duty_pct: u8,
-        end_duty_pct: u8,
-        duration_ms: u16,
-    ) -> Result<(), Error>;
-
-    /// Check whether a duty-cycle fade is running
-    fn is_duty_fade_running(&self) -> bool;
+    _cs: PhantomData<CS>,
 }
 
-/// Channel HW interface
-pub trait ChannelHW {
-    /// Configure Channel HW except for the duty which is set via
-    /// [`Self::set_duty_hw`].
-    fn configure_hw(&mut self) -> Result<(), Error>;
-    /// Configure the hardware for the channel with a specific pin
-    /// configuration.
-    fn configure_hw_with_drive_mode(&mut self, cfg: DriveMode) -> Result<(), Error>;
+// ============================================================================
+// Channel struct
+// ============================================================================
 
-    /// Set channel duty HW
-    fn set_duty_hw(&self, duty: u32);
-
-    /// Start a duty-cycle fade HW
-    fn start_duty_fade_hw(
-        &self,
-        start_duty: u32,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    );
-
-    /// Check whether a duty-cycle fade is running HW
-    fn is_duty_fade_running_hw(&self) -> bool;
+/// LEDC Channel with compile-time configuration.
+///
+/// The `output_pin` is wrapped in `Option` to allow safe ownership transfer
+/// during state transitions (e.g., `attach()`). This avoids unsafe `ptr::read`
+/// patterns when moving fields out of a type with a `Drop` impl.
+pub struct Channel<'d, const CH: u8, SPEED, STATE>
+where
+    (): ValidChannel<CH>,
+{
+    // Option allows safe .take() during attach() to transfer ownership
+    // without needing ManuallyDrop + ptr::read
+    output_pin: Option<crate::gpio::interconnect::OutputSignal<'d>>,
+    _speed: PhantomData<SPEED>,
+    _state: PhantomData<STATE>,
 }
 
-/// Channel struct
-pub struct Channel<'a, S: TimerSpeed> {
-    ledc: &'a RegisterBlock,
-    timer: Option<&'a dyn TimerIFace<S>>,
-    number: Number,
-    output_pin: interconnect::OutputSignal<'a>,
-}
-
-impl<'a, S: TimerSpeed> Channel<'a, S> {
-    /// Return a new channel
-    pub fn new(number: Number, output_pin: impl PeripheralOutput<'a>) -> Self {
-        let ledc = LEDC::regs();
+impl<'d, const CH: u8> Channel<'d, CH, LowSpeed, Unattached>
+where
+    (): ValidChannel<CH>,
+{
+    /// Create a new unattached channel.
+    pub fn new(output_pin: impl PeripheralOutput<'d>) -> Self {
         Channel {
-            ledc,
-            timer: None,
-            number,
-            output_pin: output_pin.into(),
+            output_pin: Some(output_pin.into()),
+            _speed: PhantomData,
+            _state: PhantomData,
         }
     }
-}
 
-impl<'a, S: TimerSpeed> ChannelIFace<'a, S> for Channel<'a, S>
-where
-    Channel<'a, S>: ChannelHW,
-{
-    /// Configure channel
-    fn configure(&mut self, config: config::Config<'a, S>) -> Result<(), Error> {
-        self.timer = Some(config.timer);
-
-        self.set_duty(config.duty_pct)?;
-        self.configure_hw_with_drive_mode(config.drive_mode)?;
-
-        Ok(())
-    }
-
-    /// Set duty % of channel
-    fn set_duty(&self, duty_pct: u8) -> Result<(), Error> {
-        let duty_exp;
-        if let Some(timer) = self.timer {
-            if let Some(timer_duty) = timer.duty() {
-                duty_exp = timer_duty as u32;
-            } else {
-                return Err(Error::Timer);
-            }
-        } else {
-            return Err(Error::Channel);
-        }
-
-        let duty_range = 2u32.pow(duty_exp);
-        let duty_value = (duty_range * duty_pct as u32) / 100;
-
-        if duty_pct > 100u8 {
-            // duty_pct greater than 100%
-            return Err(Error::Duty);
-        }
-
-        self.set_duty_hw(duty_value);
-
-        Ok(())
-    }
-
-    /// Start a duty fade from one % to another.
+    /// Attach this channel to a configured timer.
     ///
-    /// There's a constraint on the combination of timer frequency, timer PWM
-    /// duty resolution (the bit count), the fade "range" (abs(start-end)), and
-    /// the duration:
+    /// This programs the channel-to-timer selection and connects the output signal.
+    /// Does NOT modify GPIO drive mode (that's the caller's responsibility).
     ///
-    /// frequency * duration / ((1<<bit_count) * abs(start-end)) < 1024
-    ///
-    /// Small percentage changes, long durations, coarse PWM resolutions (that
-    /// is, low bit counts), and high timer frequencies will all be more likely
-    /// to fail this requirement.  If it does fail, this function will return
-    /// an error Result.
-    fn start_duty_fade(
-        &self,
-        start_duty_pct: u8,
-        end_duty_pct: u8,
-        duration_ms: u16,
-    ) -> Result<(), Error> {
-        let duty_exp;
-        let frequency;
-        if start_duty_pct > 100u8 {
-            return Err(Error::Fade(FadeError::StartDuty));
-        }
-        if end_duty_pct > 100u8 {
-            return Err(Error::Fade(FadeError::EndDuty));
-        }
-        if let Some(timer) = self.timer {
-            if let Some(timer_duty) = timer.duty() {
-                if timer.frequency() > 0 {
-                    duty_exp = timer_duty as u32;
-                    frequency = timer.frequency();
-                } else {
-                    return Err(Error::Timer);
-                }
-            } else {
-                return Err(Error::Timer);
-            }
-        } else {
-            return Err(Error::Channel);
-        }
-
-        let duty_range = (1u32 << duty_exp) - 1;
-        let start_duty_value = (duty_range * start_duty_pct as u32) / 100;
-        let end_duty_value = (duty_range * end_duty_pct as u32) / 100;
-
-        // NB: since we do the multiplication first here, there's no loss of
-        // precision from using milliseconds instead of (e.g.) nanoseconds.
-        let pwm_cycles = (duration_ms as u32) * frequency / 1000;
-
-        let abs_duty_diff = end_duty_value.abs_diff(start_duty_value);
-        let duty_steps: u32 = u16::try_from(abs_duty_diff).unwrap_or(65535).into();
-        // This conversion may fail if duration_ms is too big, and if either
-        // duty_steps gets truncated, or the fade is over a short range of duty
-        // percentages, so it's too small.  Returning an Err in either case is
-        // fine: shortening the duration_ms will sort things out.
-        let cycles_per_step: u16 = (pwm_cycles / duty_steps)
-            .try_into()
-            .map_err(|_| Error::Fade(FadeError::Duration))
-            .and_then(|res| {
-                if res > 1023 {
-                    Err(Error::Fade(FadeError::Duration))
-                } else {
-                    Ok(res)
-                }
-            })?;
-        // This can't fail unless abs_duty_diff is bigger than 65536*65535-1,
-        // and so duty_steps gets truncated.  But that requires duty_exp to be
-        // at least 32, and the hardware only supports up to 20.  Still, handle
-        // it in case something changes in the future.
-        let duty_per_cycle: u16 = (abs_duty_diff / duty_steps)
-            .try_into()
-            .map_err(|_| Error::Fade(FadeError::DutyRange))?;
-
-        self.start_duty_fade_hw(
-            start_duty_value,
-            end_duty_value > start_duty_value,
-            duty_steps.try_into().unwrap(),
-            cycles_per_step,
-            duty_per_cycle,
-        );
-
-        Ok(())
-    }
-
-    fn is_duty_fade_running(&self) -> bool {
-        self.is_duty_fade_running_hw()
-    }
-}
-
-mod ehal1 {
-    use embedded_hal::pwm::{self, ErrorKind, ErrorType, SetDutyCycle};
-
-    use super::{Channel, ChannelHW, Error};
-    use crate::ledc::timer::TimerSpeed;
-
-    impl pwm::Error for Error {
-        fn kind(&self) -> pwm::ErrorKind {
-            ErrorKind::Other
-        }
-    }
-
-    impl<S: TimerSpeed> ErrorType for Channel<'_, S> {
-        type Error = Error;
-    }
-
-    impl<'a, S: TimerSpeed> SetDutyCycle for Channel<'a, S>
+    /// Consumes `self` and returns an attached channel. The output pin ownership
+    /// is safely transferred to the new channel.
+    pub fn attach<CS, const FREQ_HZ: u32, const DUTY_BITS: u8, const TIM: u8>(
+        mut self,
+        _timer: &Timer<'d, TIM, LowSpeed, Configured<CS, FREQ_HZ, DUTY_BITS>>,
+    ) -> Channel<'d, CH, LowSpeed, Attached<TIM, CS, FREQ_HZ, DUTY_BITS>>
     where
-        Channel<'a, S>: ChannelHW,
+        CS: LedcClockSource,
+        (): ValidTimer<TIM> + ValidDutyBits<DUTY_BITS>,
     {
-        fn max_duty_cycle(&self) -> u16 {
-            let duty_exp;
+        // Take ownership of the pin from self.
+        // This leaves self.output_pin = None, so Drop won't do hardware cleanup.
+        // The pin ownership transfers to the new Channel.
+        let pin = self
+            .output_pin
+            .take()
+            .expect("Channel output_pin should always be Some in Unattached state");
 
-            if let Some(timer_duty) = self.timer.and_then(|timer| timer.duty()) {
-                duty_exp = timer_duty as u32;
-            } else {
-                return 0;
-            }
+        let ledc = LEDC::regs();
 
-            let duty_range = 2u32.pow(duty_exp);
-
-            duty_range as u16
-        }
-
-        fn set_duty_cycle(&mut self, mut duty: u16) -> Result<(), Self::Error> {
-            let max = self.max_duty_cycle();
-            duty = if duty > max { max } else { duty };
-            self.set_duty_hw(duty.into());
-            Ok(())
-        }
-    }
-}
-
-impl<S: crate::ledc::timer::TimerSpeed> Channel<'_, S> {
-    #[cfg(esp32)]
-    fn set_channel(&mut self, timer_number: u8) {
-        if S::IS_HS {
-            let ch = self.ledc.hsch(self.number as usize);
-            ch.hpoint().write(|w| unsafe { w.hpoint().bits(0x0) });
-            ch.conf0()
-                .modify(|_, w| unsafe { w.sig_out_en().set_bit().timer_sel().bits(timer_number) });
-        } else {
-            let ch = self.ledc.lsch(self.number as usize);
-            ch.hpoint().write(|w| unsafe { w.hpoint().bits(0x0) });
-            ch.conf0()
-                .modify(|_, w| unsafe { w.sig_out_en().set_bit().timer_sel().bits(timer_number) });
-        }
-        self.start_duty_without_fading();
-    }
-    #[cfg(not(esp32))]
-    fn set_channel(&mut self, timer_number: u8) {
-        {
-            let ch = self.ledc.ch(self.number as usize);
-            ch.hpoint().write(|w| unsafe { w.hpoint().bits(0x0) });
-            ch.conf0().modify(|_, w| {
-                w.sig_out_en().set_bit();
-                unsafe { w.timer_sel().bits(timer_number) }
-            });
-        }
-
-        // this is needed to make low duty-resolutions / high frequencies work
-        #[cfg(any(esp32h2, esp32c6))]
-        self.ledc
-            .ch_gamma_wr_addr(self.number as usize)
-            .write(|w| unsafe { w.bits(0) });
-
-        self.start_duty_without_fading();
-    }
-
-    #[cfg(esp32)]
-    fn start_duty_without_fading(&self) {
-        if S::IS_HS {
-            self.ledc
-                .hsch(self.number as usize)
-                .conf1()
-                .write(|w| unsafe {
-                    w.duty_start().set_bit();
-                    w.duty_inc().set_bit();
-                    w.duty_num().bits(0x1);
-                    w.duty_cycle().bits(0x1);
-                    w.duty_scale().bits(0x0)
-                });
-        } else {
-            self.ledc
-                .lsch(self.number as usize)
-                .conf1()
-                .write(|w| unsafe {
-                    w.duty_start().set_bit();
-                    w.duty_inc().set_bit();
-                    w.duty_num().bits(0x1);
-                    w.duty_cycle().bits(0x1);
-                    w.duty_scale().bits(0x0)
-                });
-        }
-    }
-    #[cfg(any(esp32c6, esp32h2))]
-    fn start_duty_without_fading(&self) {
-        let cnum = self.number as usize;
-        self.ledc
-            .ch(cnum)
-            .conf1()
-            .write(|w| w.duty_start().set_bit());
-        self.ledc.ch_gamma_wr(cnum).write(|w| {
-            w.ch_gamma_duty_inc().set_bit();
-            unsafe {
-                w.ch_gamma_duty_num().bits(0x1);
-                w.ch_gamma_duty_cycle().bits(0x1);
-                w.ch_gamma_scale().bits(0x0)
-            }
+        // Set hpoint to 0 and configure channel to use the timer
+        let ch = ledc.ch(CH as usize);
+        // SAFETY: hpoint is a hardware register field; value 0 is valid.
+        ch.hpoint().write(|w| unsafe { w.hpoint().bits(0x0) });
+        ch.conf0().modify(|_, w| {
+            w.sig_out_en().set_bit();
+            // SAFETY: timer_sel accepts values 0-3, validated by ValidTimer<TIM>.
+            unsafe { w.timer_sel().bits(TIM) }
         });
-    }
-    #[cfg(not(any(esp32, esp32c6, esp32h2)))]
-    fn start_duty_without_fading(&self) {
-        self.ledc.ch(self.number as usize).conf1().write(|w| {
+
+        // Start duty without fading
+        ch.conf1().write(|w| {
             w.duty_start().set_bit();
             w.duty_inc().set_bit();
+            // SAFETY: These are hardware register fields with valid constant values.
             unsafe {
                 w.duty_num().bits(0x1);
                 w.duty_cycle().bits(0x1);
                 w.duty_scale().bits(0x0)
             }
         });
-    }
 
-    #[cfg(esp32)]
-    fn start_duty_fade_inner(
-        &self,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    ) {
-        if S::IS_HS {
-            self.ledc
-                .hsch(self.number as usize)
-                .conf1()
-                .write(|w| unsafe {
-                    w.duty_start()
-                        .set_bit()
-                        .duty_inc()
-                        .variant(duty_inc)
-                        .duty_num() // count of incs before stopping
-                        .bits(duty_steps)
-                        .duty_cycle() // overflows between incs
-                        .bits(cycles_per_step)
-                        .duty_scale()
-                        .bits(duty_per_cycle)
-                });
-        } else {
-            self.ledc
-                .lsch(self.number as usize)
-                .conf1()
-                .write(|w| unsafe {
-                    w.duty_start()
-                        .set_bit()
-                        .duty_inc()
-                        .variant(duty_inc)
-                        .duty_num() // count of incs before stopping
-                        .bits(duty_steps)
-                        .duty_cycle() // overflows between incs
-                        .bits(cycles_per_step)
-                        .duty_scale()
-                        .bits(duty_per_cycle)
-                });
+        // Latch configuration
+        ch.conf0().modify(|_, w| w.para_up().set_bit());
+
+        // Enable output
+        pin.set_output_enable(true);
+
+        // Connect to GPIO matrix
+        let signal = match CH {
+            0 => OutputSignal::LEDC_LS_SIG0,
+            1 => OutputSignal::LEDC_LS_SIG1,
+            2 => OutputSignal::LEDC_LS_SIG2,
+            3 => OutputSignal::LEDC_LS_SIG3,
+            4 => OutputSignal::LEDC_LS_SIG4,
+            5 => OutputSignal::LEDC_LS_SIG5,
+            6 => OutputSignal::LEDC_LS_SIG6,
+            7 => OutputSignal::LEDC_LS_SIG7,
+            _ => {
+                // This branch is unreachable due to ValidChannel<CH> bound,
+                // but we need it for exhaustiveness. The type system guarantees
+                // CH is 0-7, so this never executes.
+                unreachable!()
+            }
+        };
+        signal.connect_to(&pin);
+
+        Channel {
+            output_pin: Some(pin),
+            _speed: PhantomData,
+            _state: PhantomData,
         }
-    }
-
-    #[cfg(any(esp32c6, esp32h2))]
-    fn start_duty_fade_inner(
-        &self,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    ) {
-        let cnum = self.number as usize;
-        self.ledc
-            .ch(cnum)
-            .conf1()
-            .write(|w| w.duty_start().set_bit());
-        self.ledc.ch_gamma_wr(cnum).write(|w| unsafe {
-            w.ch_gamma_duty_inc()
-                .variant(duty_inc)
-                .ch_gamma_duty_num() // count of incs before stopping
-                .bits(duty_steps)
-                .ch_gamma_duty_cycle() // overflows between incs
-                .bits(cycles_per_step)
-                .ch_gamma_scale()
-                .bits(duty_per_cycle)
-        });
-        self.ledc
-            .ch_gamma_wr_addr(cnum)
-            .write(|w| unsafe { w.ch_gamma_wr_addr().bits(0) });
-        self.ledc
-            .ch_gamma_conf(cnum)
-            .write(|w| unsafe { w.ch_gamma_entry_num().bits(0x1) });
-    }
-
-    #[cfg(not(any(esp32, esp32c6, esp32h2)))]
-    fn start_duty_fade_inner(
-        &self,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    ) {
-        self.ledc
-            .ch(self.number as usize)
-            .conf1()
-            .write(|w| unsafe {
-                w.duty_start().set_bit();
-                w.duty_inc().variant(duty_inc);
-                // count of incs before stopping
-                w.duty_num().bits(duty_steps);
-                // overflows between incs
-                w.duty_cycle().bits(cycles_per_step);
-                w.duty_scale().bits(duty_per_cycle)
-            });
-    }
-
-    #[cfg(esp32)]
-    fn update_channel(&self) {
-        if !S::IS_HS {
-            self.ledc
-                .lsch(self.number as usize)
-                .conf0()
-                .modify(|_, w| w.para_up().set_bit());
-        }
-    }
-    #[cfg(not(esp32))]
-    fn update_channel(&self) {
-        self.ledc
-            .ch(self.number as usize)
-            .conf0()
-            .modify(|_, w| w.para_up().set_bit());
     }
 }
 
-impl<S> ChannelHW for Channel<'_, S>
+impl<'d, const CH: u8, const TIM: u8, CS, const FREQ_HZ: u32, const DUTY_BITS: u8>
+    Channel<'d, CH, LowSpeed, Attached<TIM, CS, FREQ_HZ, DUTY_BITS>>
 where
-    S: crate::ledc::timer::TimerSpeed,
+    CS: LedcClockSource,
+    (): ValidChannel<CH> + ValidTimer<TIM> + ValidDutyBits<DUTY_BITS>,
 {
-    /// Configure Channel HW
-    fn configure_hw(&mut self) -> Result<(), Error> {
-        self.configure_hw_with_drive_mode(DriveMode::PushPull)
+    /// Set the duty cycle.
+    ///
+    /// This is the hot-path: only a shift and MMIO writes, no recomputation.
+    #[inline(always)]
+    pub fn set_duty(&mut self, duty: Duty<DUTY_BITS>) {
+        let hw = duty.raw() << 4;
+        set_duty_and_commit::<CH>(hw);
     }
-    fn configure_hw_with_drive_mode(&mut self, cfg: DriveMode) -> Result<(), Error> {
-        if let Some(timer) = self.timer {
-            if !timer.is_configured() {
-                return Err(Error::Timer);
-            }
 
-            self.output_pin
-                .apply_output_config(&OutputConfig::default().with_drive_mode(cfg));
-            self.output_pin.set_output_enable(true);
+    /// Set duty cycle from a raw u32 value (0..2^DUTY_BITS - 1).
+    ///
+    /// This bypasses the `Duty` wrapper for cases where the caller manages
+    /// their own range guarantees. The value is written directly to hardware.
+    #[inline(always)]
+    pub fn set_duty_raw(&mut self, duty: u32) {
+        let hw = duty << 4;
+        set_duty_and_commit::<CH>(hw);
+    }
+}
 
-            let timer_number = timer.number() as u8;
+// ============================================================================
+// Single duty commit primitive (centralized)
+// ============================================================================
 
-            self.set_channel(timer_number);
-            self.update_channel();
+/// Write duty and commit in a single sequence.
+/// This is the ONLY place that writes duty + duty_start + para_up.
+#[inline(always)]
+fn set_duty_and_commit<const CH: u8>(duty_shifted: u32)
+where
+    (): ValidChannel<CH>,
+{
+    let ledc = LEDC::regs();
+    let ch = ledc.ch(CH as usize);
 
-            #[cfg(esp32)]
-            let signal = if S::IS_HS {
-                #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-                match self.number {
-                    Number::Channel0 => OutputSignal::LEDC_HS_SIG0,
-                    Number::Channel1 => OutputSignal::LEDC_HS_SIG1,
-                    Number::Channel2 => OutputSignal::LEDC_HS_SIG2,
-                    Number::Channel3 => OutputSignal::LEDC_HS_SIG3,
-                    Number::Channel4 => OutputSignal::LEDC_HS_SIG4,
-                    Number::Channel5 => OutputSignal::LEDC_HS_SIG5,
-                    Number::Channel6 => OutputSignal::LEDC_HS_SIG6,
-                    Number::Channel7 => OutputSignal::LEDC_HS_SIG7,
-                }
-            } else {
-                match self.number {
-                    Number::Channel0 => OutputSignal::LEDC_LS_SIG0,
-                    Number::Channel1 => OutputSignal::LEDC_LS_SIG1,
-                    Number::Channel2 => OutputSignal::LEDC_LS_SIG2,
-                    Number::Channel3 => OutputSignal::LEDC_LS_SIG3,
-                    Number::Channel4 => OutputSignal::LEDC_LS_SIG4,
-                    Number::Channel5 => OutputSignal::LEDC_LS_SIG5,
-                    #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-                    Number::Channel6 => OutputSignal::LEDC_LS_SIG6,
-                    #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-                    Number::Channel7 => OutputSignal::LEDC_LS_SIG7,
-                }
+    // Write duty value
+    // SAFETY: duty register accepts the shifted duty value.
+    ch.duty().write(|w| unsafe { w.duty().bits(duty_shifted) });
+
+    // Start duty (no fade)
+    ch.conf1().write(|w| {
+        w.duty_start().set_bit();
+        w.duty_inc().set_bit();
+        // SAFETY: These are hardware register fields with valid constant values.
+        unsafe {
+            w.duty_num().bits(0x1);
+            w.duty_cycle().bits(0x1);
+            w.duty_scale().bits(0x0)
+        }
+    });
+
+    // Latch
+    ch.conf0().modify(|_, w| w.para_up().set_bit());
+}
+
+// ============================================================================
+// Drop implementation (stop PWM and disconnect)
+// ============================================================================
+
+impl<'d, const CH: u8, SPEED, STATE> Drop for Channel<'d, CH, SPEED, STATE>
+where
+    (): ValidChannel<CH>,
+{
+    fn drop(&mut self) {
+        // Only perform hardware cleanup if we still own the pin.
+        // If the pin was taken (e.g., during attach()), output_pin is None
+        // and we skip cleanup (the new Channel owner will handle it).
+        if self.output_pin.is_some() {
+            let ledc = LEDC::regs();
+            let ch = ledc.ch(CH as usize);
+
+            // Disable signal output
+            ch.conf0().modify(|_, w| w.sig_out_en().clear_bit());
+
+            // Stop duty
+            ch.conf1().write(|w| w.duty_start().clear_bit());
+
+            // Latch
+            ch.conf0().modify(|_, w| w.para_up().set_bit());
+
+            // OutputSignal will be dropped with the channel, disconnecting from GPIO matrix
+        }
+    }
+}
+
+// ============================================================================
+// embedded-hal SetDutyCycle implementation
+// ============================================================================
+
+mod ehal1 {
+    use embedded_hal::pwm::{ErrorKind, ErrorType, SetDutyCycle};
+
+    use super::{Attached, Channel, LowSpeed};
+    use crate::ledc::{
+        LedcClockSource,
+        sealed::{ValidChannel, ValidDutyBits, ValidTimer},
+    };
+
+    /// Errors for embedded-hal PWM trait.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub enum Error {
+        /// Other error.
+        Other,
+    }
+
+    impl embedded_hal::pwm::Error for Error {
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    impl<const CH: u8, const TIM: u8, CS, const FREQ_HZ: u32, const DUTY_BITS: u8> ErrorType
+        for Channel<'_, CH, LowSpeed, Attached<TIM, CS, FREQ_HZ, DUTY_BITS>>
+    where
+        CS: LedcClockSource,
+        (): ValidChannel<CH> + ValidTimer<TIM> + ValidDutyBits<DUTY_BITS>,
+    {
+        type Error = Error;
+    }
+
+    impl<const CH: u8, const TIM: u8, CS, const FREQ_HZ: u32, const DUTY_BITS: u8> SetDutyCycle
+        for Channel<'_, CH, LowSpeed, Attached<TIM, CS, FREQ_HZ, DUTY_BITS>>
+    where
+        CS: LedcClockSource,
+        (): ValidChannel<CH> + ValidTimer<TIM> + ValidDutyBits<DUTY_BITS>,
+    {
+        fn max_duty_cycle(&self) -> u16 {
+            const {
+                assert!(
+                    DUTY_BITS <= 16,
+                    "embedded-hal SetDutyCycle requires DUTY_BITS <= 16"
+                )
             };
-            #[cfg(not(esp32))]
-            let signal = match self.number {
-                Number::Channel0 => OutputSignal::LEDC_LS_SIG0,
-                Number::Channel1 => OutputSignal::LEDC_LS_SIG1,
-                Number::Channel2 => OutputSignal::LEDC_LS_SIG2,
-                Number::Channel3 => OutputSignal::LEDC_LS_SIG3,
-                Number::Channel4 => OutputSignal::LEDC_LS_SIG4,
-                Number::Channel5 => OutputSignal::LEDC_LS_SIG5,
-                #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-                Number::Channel6 => OutputSignal::LEDC_LS_SIG6,
-                #[cfg(not(any(esp32c2, esp32c3, esp32c6, esp32h2)))]
-                Number::Channel7 => OutputSignal::LEDC_LS_SIG7,
-            };
-
-            signal.connect_to(&self.output_pin);
-        } else {
-            return Err(Error::Timer);
+            ((1u32 << DUTY_BITS) - 1) as u16
         }
 
-        Ok(())
-    }
-
-    /// Set duty in channel HW
-    #[cfg(esp32)]
-    fn set_duty_hw(&self, duty: u32) {
-        if S::IS_HS {
-            self.ledc
-                .hsch(self.number as usize)
-                .duty()
-                .write(|w| unsafe { w.duty().bits(duty << 4) });
-        } else {
-            self.ledc
-                .lsch(self.number as usize)
-                .duty()
-                .write(|w| unsafe { w.duty().bits(duty << 4) });
+        fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
+            let max = self.max_duty_cycle();
+            let clamped = if duty > max { max } else { duty };
+            self.set_duty_raw(clamped as u32);
+            Ok(())
         }
-        self.start_duty_without_fading();
-        self.update_channel();
-    }
-
-    /// Set duty in channel HW
-    #[cfg(not(esp32))]
-    fn set_duty_hw(&self, duty: u32) {
-        self.ledc
-            .ch(self.number as usize)
-            .duty()
-            .write(|w| unsafe { w.duty().bits(duty << 4) });
-        self.start_duty_without_fading();
-        self.update_channel();
-    }
-
-    /// Start a duty-cycle fade HW
-    #[cfg(esp32)]
-    fn start_duty_fade_hw(
-        &self,
-        start_duty: u32,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    ) {
-        if S::IS_HS {
-            self.ledc
-                .hsch(self.number as usize)
-                .duty()
-                .write(|w| unsafe { w.duty().bits(start_duty << 4) });
-            self.ledc
-                .int_clr()
-                .write(|w| w.duty_chng_end_hsch(self.number as u8).clear_bit_by_one());
-        } else {
-            self.ledc
-                .lsch(self.number as usize)
-                .duty()
-                .write(|w| unsafe { w.duty().bits(start_duty << 4) });
-            self.ledc
-                .int_clr()
-                .write(|w| w.duty_chng_end_lsch(self.number as u8).clear_bit_by_one());
-        }
-        self.start_duty_fade_inner(duty_inc, duty_steps, cycles_per_step, duty_per_cycle);
-        self.update_channel();
-    }
-
-    /// Start a duty-cycle fade HW
-    #[cfg(not(esp32))]
-    fn start_duty_fade_hw(
-        &self,
-        start_duty: u32,
-        duty_inc: bool,
-        duty_steps: u16,
-        cycles_per_step: u16,
-        duty_per_cycle: u16,
-    ) {
-        self.ledc
-            .ch(self.number as usize)
-            .duty()
-            .write(|w| unsafe { w.duty().bits(start_duty << 4) });
-        self.ledc
-            .int_clr()
-            .write(|w| w.duty_chng_end_ch(self.number as u8).clear_bit_by_one());
-        self.start_duty_fade_inner(duty_inc, duty_steps, cycles_per_step, duty_per_cycle);
-        self.update_channel();
-    }
-
-    #[cfg(esp32)]
-    fn is_duty_fade_running_hw(&self) -> bool {
-        let reg = self.ledc.int_raw().read();
-        if S::IS_HS {
-            reg.duty_chng_end_hsch(self.number as u8).bit_is_clear()
-        } else {
-            reg.duty_chng_end_lsch(self.number as u8).bit_is_clear()
-        }
-    }
-
-    #[cfg(not(esp32))]
-    fn is_duty_fade_running_hw(&self) -> bool {
-        self.ledc
-            .int_raw()
-            .read()
-            .duty_chng_end_ch(self.number as u8)
-            .bit_is_clear()
     }
 }
