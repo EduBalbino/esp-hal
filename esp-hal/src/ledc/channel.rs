@@ -17,6 +17,9 @@ use crate::{
     peripherals::LEDC,
 };
 
+#[cfg(feature = "ledc-iram-safe")]
+use procmacros::ram;
+
 // ============================================================================
 // Channel typestates
 // ============================================================================
@@ -118,24 +121,18 @@ where
         // Enable output
         pin.set_output_enable(true);
 
-        // Connect to GPIO matrix
-        let signal = match CH {
-            0 => OutputSignal::LEDC_LS_SIG0,
-            1 => OutputSignal::LEDC_LS_SIG1,
-            2 => OutputSignal::LEDC_LS_SIG2,
-            3 => OutputSignal::LEDC_LS_SIG3,
-            4 => OutputSignal::LEDC_LS_SIG4,
-            5 => OutputSignal::LEDC_LS_SIG5,
-            6 => OutputSignal::LEDC_LS_SIG6,
-            7 => OutputSignal::LEDC_LS_SIG7,
-            _ => {
-                // This branch is unreachable due to ValidChannel<CH> bound,
-                // but we need it for exhaustiveness. The type system guarantees
-                // CH is 0-7, so this never executes.
-                unreachable!()
-            }
-        };
-        signal.connect_to(&pin);
+        // Connect to GPIO matrix using const table (no match needed)
+        const SIGNALS: [OutputSignal; 8] = [
+            OutputSignal::LEDC_LS_SIG0,
+            OutputSignal::LEDC_LS_SIG1,
+            OutputSignal::LEDC_LS_SIG2,
+            OutputSignal::LEDC_LS_SIG3,
+            OutputSignal::LEDC_LS_SIG4,
+            OutputSignal::LEDC_LS_SIG5,
+            OutputSignal::LEDC_LS_SIG6,
+            OutputSignal::LEDC_LS_SIG7,
+        ];
+        SIGNALS[CH as usize].connect_to(&pin);
 
         Channel {
             output_pin: Some(pin),
@@ -169,6 +166,15 @@ where
         let hw = duty << 4;
         set_duty_and_commit::<CH>(hw);
     }
+
+    /// Get the current duty cycle value.
+    ///
+    /// Reads the hardware register and returns the raw duty value (0..2^DUTY_BITS - 1).
+    #[inline(always)]
+    pub fn current_duty(&self) -> u32 {
+        let ledc = LEDC::regs();
+        ledc.ch(CH as usize).duty().read().duty().bits() >> 4
+    }
 }
 
 // ============================================================================
@@ -177,6 +183,7 @@ where
 
 /// Write duty and commit in a single sequence.
 /// This is the ONLY place that writes duty + duty_start + para_up.
+#[cfg_attr(feature = "ledc-iram-safe", ram)]
 #[inline(always)]
 fn set_duty_and_commit<const CH: u8>(duty_shifted: u32)
 where

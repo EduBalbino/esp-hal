@@ -279,6 +279,9 @@ defmt = [
 ## Use externally connected PSRAM (`quad` by default, can be configured to `octal` via ESP_HAL_CONFIG_PSRAM_MODE)
 psram = []
 
+## Place LEDC duty update hot-path in IRAM for RT-safe/ISR-safe operation.
+ledc-iram-safe = []
+
 #! ### Unstable APIs
 #! Unstable APIs are drivers and features that are not yet ready for general use.
 #! They may be incomplete, have bugs, or be subject to change without notice.
