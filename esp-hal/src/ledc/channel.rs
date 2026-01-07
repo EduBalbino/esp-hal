@@ -166,15 +166,6 @@ where
         let hw = duty << 4;
         set_duty_and_commit::<CH>(hw);
     }
-
-    /// Get the current duty cycle value.
-    ///
-    /// Reads the hardware register and returns the raw duty value (0..2^DUTY_BITS - 1).
-    #[inline(always)]
-    pub fn current_duty(&self) -> u32 {
-        let ledc = LEDC::regs();
-        ledc.ch(CH as usize).duty().read().duty().bits() >> 4
-    }
 }
 
 // ============================================================================

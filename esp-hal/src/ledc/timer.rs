@@ -49,11 +49,11 @@ pub const fn compute_divisor(clock_hz: u32, freq_hz: u32, duty_bits: u8) -> u32 
 
     assert!(
         divisor >= 256,
-        "LEDC: divisor too small (frequency too high for given duty bits)"
+        "LEDC: frequency too high for given duty resolution. Try reducing frequency or lowering duty_bits."
     );
     assert!(
         divisor <= LEDC_TIMER_DIV_NUM_MAX,
-        "LEDC: divisor too large (frequency too low for given duty bits)"
+        "LEDC: frequency too low for given duty resolution. Try increasing frequency or raising duty_bits."
     );
 
     divisor as u32
